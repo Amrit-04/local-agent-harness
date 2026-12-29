@@ -1,0 +1,234 @@
+tasks:
+  - id: csv_revenue_sum
+    category: csv_aggregation
+    title: Sum total revenue from CSV
+    mock_fault: think_and_fence
+    prompt: >-
+      Read sales.csv and compute total revenue (sum of qty * price across all rows).
+      Reply with the total formatted to 2 decimal places.
+    files:
+      sales.csv: |
+        item,qty,price
+        book,2,15.50
+        pen,10,1.25
+        bag,3,40.00
+        lamp,1,27.00
+    verifier:
+      type: number_approx
+      expected: 190.50
+      tolerance: 0.01
+
+  - id: csv_top_category
+    category: csv_aggregation
+    title: Find highest-revenue category
+    mock_fault: none
+    prompt: >-
+      Read sales.csv, aggregate qty * price by category, and return the top category
+      and revenue as category:amount (2 decimals).
+    files:
+      sales.csv: |
+        category,qty,price
+        stationery,10,1.25
+        stationery,4,3.50
+        books,3,20.00
+        books,2,15.00
+        electronics,2,55.00
+    verifier:
+      type: exact_contains
+      expected: "electronics:110.00"
+
+  - id: bugfix_discount
+    category: bugfix
+    title: Fix discount sign bug in Python module
+    mock_fault: wrong_arg_type
+    prompt: >-
+      Inspect pricing.py, fix the bug in apply_discount so it subtracts the percentage
+      discount instead of adding it, and verify with Python assertions.
+    files:
+      pricing.py: |
+        def apply_discount(price: float, percent: float) -> float:
+            if not 0 <= percent <= 100:
+                raise ValueError('percent must be between 0 and 100')
+            return round(price * (1 + percent / 100.0), 2)
+    verifier:
+      type: python_assert
+      code: |
+        import sys; sys.path.insert(0, '.')
+        from pricing import apply_discount
+        assert apply_discount(100, 20) == 80.0
+        assert apply_discount(50, 10) == 45.0
+        assert apply_discount(200, 0) == 200.0
+
+  - id: bugfix_palindrome
+    category: bugfix
+    title: Fix palindrome normalization bug
+    mock_fault: trailing_comma
+    prompt: >-
+      Fix is_palindrome in text_utils.py so it ignores case and non-alphanumeric
+      characters, then verify with assertions.
+    files:
+      text_utils.py: |
+        def is_palindrome(text: str) -> bool:
+            return text == text[::-1]
+    verifier:
+      type: python_assert
+      code: |
+        import sys; sys.path.insert(0, '.')
+        from text_utils import is_palindrome
+        assert is_palindrome("A man, a plan, a canal: Panama") is True
+        assert is_palindrome("RaceCar") is True
+        assert is_palindrome("hello") is False
+
+  - id: regex_error_ips
+    category: log_regex
+    title: Extract unique IPv4 addresses on ERROR lines
+    mock_fault: unknown_tool
+    prompt: >-
+      Search app.log for ERROR lines and return the sorted unique IPv4 addresses
+      as a comma-separated list.
+    files:
+      app.log: |
+        2026-01-01 INFO 10.0.0.1 started
+        2026-01-01 ERROR 10.0.0.5 timeout
+        2026-01-01 WARN 10.0.0.9 retrying
+        2026-01-01 ERROR 10.0.0.2 connection refused
+        2026-01-01 ERROR 10.0.0.5 retry failed
+    verifier:
+      type: exact_contains
+      expected: "10.0.0.2,10.0.0.5"
+
+  - id: regex_request_ids
+    category: log_regex
+    title: Count unique request IDs with HTTP 500
+    mock_fault: none
+    prompt: >-
+      Parse http.log and count the unique req_id values on lines containing status=500.
+      Reply as count=<N>.
+    files:
+      http.log: |
+        ts=1 status=200 req_id=REQ-100
+        ts=2 status=500 req_id=REQ-101
+        ts=3 status=500 req_id=REQ-102
+        ts=4 status=500 req_id=REQ-101
+        ts=5 status=404 req_id=REQ-103
+        ts=6 status=500 req_id=REQ-104
+    verifier:
+      type: exact_contains
+      expected: "count=3"
+
+  - id: stats_summary
+    category: statistics
+    title: Compute mean, median, and sample stdev
+    mock_fault: prose_wrapper
+    prompt: >-
+      Read numeric values from values.txt and compute mean, median, and sample
+      standard deviation to 2 decimal places formatted as mean=X,median=Y,stdev=Z.
+    files:
+      values.txt: |
+        10
+        20
+        30
+        40
+        50
+    verifier:
+      type: exact_contains
+      expected: "mean=30.00,median=30.00,stdev=15.81"
+
+  - id: stats_outliers
+    category: statistics
+    title: Detect IQR outliers in sensor readings
+    mock_fault: missing_field
+    prompt: >-
+      Read sensors.csv and identify numeric outliers using the 1.5 * IQR rule.
+      Return them sorted and comma-separated.
+    files:
+      sensors.csv: |
+        ts,reading
+        1,10
+        2,11
+        3,10
+        4,12
+        5,11
+        6,10
+        7,13
+        8,12
+        9,11
+        10,95
+    verifier:
+      type: exact_contains
+      expected: "95"
+
+  - id: pipeline_transform
+    category: multi_step_io
+    title: Read, normalize, sort, and write JSON user list
+    mock_fault: broken_json
+    prompt: >-
+      Read raw_users.txt, strip whitespace, lowercase, remove empty lines, sort
+      alphabetically, and write the JSON array to users_clean.json.
+    files:
+      raw_users.txt: |2
+          Diana
+        ALICE
+        bob
+
+        Charlie
+    verifier:
+      type: file_json_equals
+      path: users_clean.json
+      expected: ["alice", "bob", "charlie", "diana"]
+
+  - id: pipeline_merge_config
+    category: multi_step_io
+    title: Merge two JSON config files
+    mock_fault: none
+    prompt: >-
+      Merge base.json and override.json (override wins) and write the result to
+      merged.json.
+    files:
+      base.json: |
+        {"host": "localhost", "port": 8000, "debug": true}
+      override.json: |
+        {"port": 9000, "debug": false, "workers": 4}
+    verifier:
+      type: file_json_equals
+      path: merged.json
+      expected:
+        host: localhost
+        port: 9000
+        debug: false
+        workers: 4
+
+  - id: missing_file_recovery
+    category: error_recovery
+    title: Recover gracefully when primary file is missing
+    mock_fault: think_and_fence
+    prompt: >-
+      Try to read primary.txt. If it does not exist, read backup.txt and return its
+      exact contents.
+    files:
+      backup.txt: "FALLBACK_TOKEN_749"
+    verifier:
+      type: exact_contains
+      expected: "FALLBACK_TOKEN_749"
+
+  - id: codegen_unit_assert
+    category: codegen
+    title: Implement iterative Fibonacci and verify assertions
+    mock_fault: wrong_arg_type
+    prompt: >-
+      Create fib.py implementing fib(n: int) -> int (raising ValueError for negative n)
+      and verify it passes unit assertions including fib(10) == 55.
+    files: {}
+    verifier:
+      type: python_assert
+      code: |
+        import sys; sys.path.insert(0, '.')
+        from fib import fib
+        assert fib(0) == 0
+        assert fib(1) == 1
+        assert fib(10) == 55
+        try:
+            fib(-1)
+            raise AssertionError("Expected ValueError for negative input")
+        except ValueError:
+            pass
