@@ -25,16 +25,37 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _ensure_columns(
+    conn: sqlite3.Connection, table: str, column_defs: dict[str, str]
+) -> None:
+    """Add any missing columns to an existing SQLite table without losing data."""
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col_name, col_ddl in column_defs.items():
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
+
+
 class TraceStore:
     """Lightweight stdlib sqlite3 store for run summaries and step-level traces."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        read_only: bool = False,
+    ) -> None:
         self.db_path = Path(db_path) if db_path is not None else get_default_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.read_only = read_only
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        if self.read_only:
+            uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+        else:
+            conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -55,6 +76,7 @@ class TraceStore:
                     sandbox_mode TEXT NOT NULL DEFAULT 'subprocess',
                     multi_agent INTEGER NOT NULL DEFAULT 0,
                     enable_repair INTEGER NOT NULL DEFAULT 1,
+                    structured_mode TEXT NOT NULL DEFAULT 'auto',
                     created_at TEXT NOT NULL,
                     finished_at TEXT
                 );
@@ -66,6 +88,7 @@ class TraceStore:
                     agent_role TEXT NOT NULL,
                     model TEXT NOT NULL,
                     retries INTEGER NOT NULL DEFAULT 0,
+                    response_mode TEXT NOT NULL DEFAULT 'unknown',
                     tool_name TEXT,
                     prompt_tokens INTEGER NOT NULL DEFAULT 0,
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +103,13 @@ class TraceStore:
                 CREATE INDEX IF NOT EXISTS idx_steps_run_id ON steps(run_id);
                 """
             )
+            # Safe migrations for trace DBs created before structured_mode / response_mode.
+            _ensure_columns(
+                conn, "runs", {"structured_mode": "TEXT NOT NULL DEFAULT 'auto'"}
+            )
+            _ensure_columns(
+                conn, "steps", {"response_mode": "TEXT NOT NULL DEFAULT 'unknown'"}
+            )
 
     def start_run(
         self,
@@ -90,14 +120,15 @@ class TraceStore:
         sandbox_mode: str = "subprocess",
         multi_agent: bool = False,
         enable_repair: bool = True,
+        structured_mode: str = "auto",
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO runs (
                     run_id, task, model, status, sandbox_mode,
-                    multi_agent, enable_repair, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    multi_agent, enable_repair, structured_mode, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -107,6 +138,7 @@ class TraceStore:
                     sandbox_mode,
                     int(multi_agent),
                     int(enable_repair),
+                    structured_mode,
                     _utc_now_iso(),
                 ),
             )
@@ -116,10 +148,10 @@ class TraceStore:
             conn.execute(
                 """
                 INSERT INTO steps (
-                    run_id, step, agent_role, model, retries, tool_name,
-                    prompt_tokens, completion_tokens, latency_ms, status,
-                    raw_output, error_detail, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    run_id, step, agent_role, model, retries, response_mode,
+                    tool_name, prompt_tokens, completion_tokens, latency_ms,
+                    status, raw_output, error_detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trace.run_id,
@@ -127,6 +159,7 @@ class TraceStore:
                     trace.agent_role,
                     trace.model,
                     trace.retries,
+                    trace.response_mode,
                     trace.tool_name,
                     trace.prompt_tokens,
                     trace.completion_tokens,
@@ -165,11 +198,15 @@ class TraceStore:
             )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
+        if self.read_only and not self.db_path.exists():
+            return None
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row) if row is not None else None
 
     def get_steps(self, run_id: str) -> list[dict[str, Any]]:
+        if self.read_only and not self.db_path.exists():
+            return []
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM steps WHERE run_id = ? ORDER BY step ASC, id ASC",
@@ -178,6 +215,8 @@ class TraceStore:
             return [dict(r) for r in rows]
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        if self.read_only and not self.db_path.exists():
+            return []
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?",
@@ -187,7 +226,7 @@ class TraceStore:
 
     def get_aggregate_stats(self, run_ids: list[str]) -> dict[str, Any]:
         """Compute aggregate telemetry across a list of run IDs."""
-        if not run_ids:
+        if not run_ids or (self.read_only and not self.db_path.exists()):
             return {
                 "runs": 0,
                 "completed_runs": 0,

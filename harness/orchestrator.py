@@ -31,18 +31,6 @@ ROLE_TOOL_PERMISSIONS: dict[str, list[str]] = {
     "coder": ["read_file", "list_dir", "search_text", "write_file", "run_python"],
 }
 
-DECISION_JSON_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["thought", "action"],
-    "properties": {
-        "thought": {"type": "string", "description": "Concise reasoning for this step."},
-        "action": {"type": "string", "enum": ["call_tool", "final_answer"]},
-        "tool_name": {"type": ["string", "null"]},
-        "tool_args": {"type": "object"},
-        "final_answer": {"type": ["string", "null"]},
-    },
-}
-
 FEW_SHOT_EXAMPLES = """Examples:
 1) Calling a tool:
 {"thought": "Inspect workspace files first.", "action": "call_tool", "tool_name": "list_dir", "tool_args": {"path": "."}, "final_answer": null}
@@ -83,7 +71,7 @@ def build_system_prompt(role: str, registry: ToolRegistry, workspace_label: str 
         f"('{workspace_label}'); absolute paths and '../' escapes are blocked.\n"
         "- run_python runs in isolated mode (-I); add `import sys; sys.path.insert(0, '.')` before importing local workspace modules.\n"
         "- If a tool returns an error, inspect the error and self-correct on the next step.\n\n"
-        f"Decision JSON Schema:\n{json.dumps(DECISION_JSON_SCHEMA, indent=2)}\n\n"
+        f"Decision JSON Schema:\n{json.dumps(ToolCallDecision.decision_json_schema(), indent=2)}\n\n"
         f"Available Tools:\n{tools_json}\n\n"
         f"{FEW_SHOT_EXAMPLES}"
     )
@@ -155,7 +143,7 @@ class AgentOrchestrator:
                 )
             worker_registry = self.base_registry.subset(allowed)
             worker_budget = max(2, min(4, self.config.max_steps))
-            status, answer, _ = self._run_loop(
+            status, answer = self._run_loop(
                 run_id=run_id,
                 task=instruction,
                 role=role,
@@ -183,12 +171,12 @@ class AgentOrchestrator:
         self,
         messages: list[dict[str, str]],
         registry: ToolRegistry,
-    ) -> tuple[ToolCallDecision | None, int, int, int, float, str, bool, str | None]:
+    ) -> tuple[ToolCallDecision | None, int, int, int, float, str, str, bool, str | None]:
         """Call LLM and validate decision, retrying up to max_retries when repair is enabled.
 
         Returns:
             (decision, retries, prompt_tokens, completion_tokens, latency_ms,
-             last_raw_output, extraction_repaired, error_detail)
+             last_raw_output, response_mode, extraction_repaired, error_detail)
         """
         max_attempts = (1 + self.config.max_retries) if self.config.enable_repair else 1
         retries = 0
@@ -196,12 +184,23 @@ class AgentOrchestrator:
         completion_tokens = 0
         latency_ms = 0.0
         last_raw = ""
+        last_mode = "plain"
         last_error: str | None = None
         working_messages = list(messages)
+        response_schema = ToolCallDecision.response_format_schema(
+            registry=registry,
+            strict_tool_schema=self.config.strict_tool_schema,
+        )
 
         for attempt in range(max_attempts):
-            resp = self.client.chat(working_messages, json_mode=True)
+            resp = self.client.chat(
+                working_messages,
+                json_mode=self.config.structured_mode != "off",
+                response_schema=response_schema,
+                structured_mode=self.config.structured_mode,
+            )
             last_raw = resp.content
+            last_mode = resp.response_mode
             prompt_tokens += resp.prompt_tokens
             completion_tokens += resp.completion_tokens
             latency_ms += resp.latency_ms
@@ -219,6 +218,7 @@ class AgentOrchestrator:
                     completion_tokens,
                     latency_ms,
                     last_raw,
+                    last_mode,
                     bool(applied_stages),
                     None if not applied_stages else f"auto-repaired: {', '.join(applied_stages)}",
                 )
@@ -242,6 +242,7 @@ class AgentOrchestrator:
             completion_tokens,
             latency_ms,
             last_raw,
+            last_mode,
             False,
             last_error,
         )
@@ -256,17 +257,15 @@ class AgentOrchestrator:
         max_steps: int,
         step_counter: list[int],
         totals: dict[str, Any],
-    ) -> tuple[Literal["completed", "failed", "max_steps"], str | None, int]:
+    ) -> tuple[Literal["completed", "failed", "max_steps"], str | None]:
         messages: list[dict[str, str]] = [
             {"role": "system", "content": build_system_prompt(role, registry)},
             {"role": "user", "content": task},
         ]
-        local_steps = 0
 
         for _ in range(max_steps):
             step_counter[0] += 1
             step_num = step_counter[0]
-            local_steps += 1
 
             (
                 decision,
@@ -275,6 +274,7 @@ class AgentOrchestrator:
                 c_toks,
                 latency_ms,
                 raw_out,
+                response_mode,
                 auto_repaired,
                 err_detail,
             ) = self._request_valid_decision(messages, registry)
@@ -290,6 +290,7 @@ class AgentOrchestrator:
                     agent_role=role,
                     model=self.client.model,
                     retries=retries,
+                    response_mode=response_mode,
                     tool_name=None,
                     prompt_tokens=p_toks,
                     completion_tokens=c_toks,
@@ -299,7 +300,7 @@ class AgentOrchestrator:
                     error_detail=err_detail,
                 )
                 self._emit_step(trace)
-                return "failed", None, local_steps
+                return "failed", None
 
             was_repaired = retries > 0 or auto_repaired
 
@@ -310,6 +311,7 @@ class AgentOrchestrator:
                     agent_role=role,
                     model=self.client.model,
                     retries=retries,
+                    response_mode=response_mode,
                     tool_name=None,
                     prompt_tokens=p_toks,
                     completion_tokens=c_toks,
@@ -319,7 +321,7 @@ class AgentOrchestrator:
                     error_detail=err_detail,
                 )
                 self._emit_step(trace)
-                return "completed", decision.final_answer, local_steps
+                return "completed", decision.final_answer
 
             assert decision.tool_name is not None
             result = registry.execute(
@@ -343,6 +345,7 @@ class AgentOrchestrator:
                 agent_role=role,
                 model=self.client.model,
                 retries=retries,
+                response_mode=response_mode,
                 tool_name=decision.tool_name,
                 prompt_tokens=p_toks,
                 completion_tokens=c_toks,
@@ -356,7 +359,7 @@ class AgentOrchestrator:
             messages.append({"role": "assistant", "content": decision.model_dump_json()})
             messages.append({"role": "user", "content": _format_observation(result)})
 
-        return "max_steps", None, local_steps
+        return "max_steps", None
 
     def run(self, task: str, *, run_id: str | None = None) -> RunSummary:
         """Execute ``task`` end-to-end, recording full telemetry in SQLite."""
@@ -368,13 +371,14 @@ class AgentOrchestrator:
             sandbox_mode=self.sandbox.mode,
             multi_agent=self.config.multi_agent,
             enable_repair=self.config.enable_repair,
+            structured_mode=self.config.structured_mode,
         )
 
         step_counter = [0]
         totals: dict[str, Any] = {"retries": 0, "tokens": 0, "latency_ms": 0.0}
         coordinator_registry = self._make_coordinator_registry(rid, step_counter, totals)
 
-        status, final_answer, _ = self._run_loop(
+        status, final_answer = self._run_loop(
             run_id=rid,
             task=task,
             role="coordinator",

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+if TYPE_CHECKING:
+    from harness.tools import ToolRegistry
+
+StructuredMode = Literal["auto", "schema", "json", "off"]
 
 
 class ToolCallDecision(BaseModel):
@@ -33,6 +38,82 @@ class ToolCallDecision(BaseModel):
             self.final_answer = self.final_answer.strip()
         return self
 
+    @classmethod
+    def decision_json_schema(cls) -> dict[str, Any]:
+        """Return the flat OpenAI-strict-compatible JSON Schema for a decision."""
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["thought", "action", "tool_name", "tool_args", "final_answer"],
+            "properties": {
+                "thought": {"type": "string"},
+                "action": {"type": "string", "enum": ["call_tool", "final_answer"]},
+                "tool_name": {"type": ["string", "null"]},
+                "tool_args": {"type": "object"},
+                "final_answer": {"type": ["string", "null"]},
+            },
+        }
+
+    @classmethod
+    def response_format_schema(
+        cls,
+        *,
+        registry: ToolRegistry | None = None,
+        strict_tool_schema: bool = False,
+    ) -> dict[str, Any]:
+        """Export an OpenAI-style ``response_format`` dict for ``json_schema`` decoding."""
+        if strict_tool_schema and registry is not None and registry.names():
+            branches: list[dict[str, Any]] = []
+            for spec in registry.prompt_schemas():
+                params = dict(spec["parameters"])
+                params.setdefault("type", "object")
+                params.setdefault("properties", {})
+                params["additionalProperties"] = False
+                branches.append(
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["thought", "action", "tool_name", "tool_args", "final_answer"],
+                        "properties": {
+                            "thought": {"type": "string"},
+                            "action": {"type": "string", "const": "call_tool"},
+                            "tool_name": {"type": "string", "const": spec["name"]},
+                            "tool_args": params,
+                            "final_answer": {"type": "null"},
+                        },
+                    }
+                )
+            branches.append(
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["thought", "action", "tool_name", "tool_args", "final_answer"],
+                    "properties": {
+                        "thought": {"type": "string"},
+                        "action": {"type": "string", "const": "final_answer"},
+                        "tool_name": {"type": "null"},
+                        "tool_args": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {},
+                        },
+                        "final_answer": {"type": "string"},
+                    },
+                }
+            )
+            schema: dict[str, Any] = {"anyOf": branches}
+        else:
+            schema = cls.decision_json_schema()
+
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "tool_call_decision",
+                "strict": True,
+                "schema": schema,
+            },
+        }
+
 
 class ToolExecutionResult(BaseModel):
     """Result returned by executing a registered tool."""
@@ -53,6 +134,7 @@ class StepTrace(BaseModel):
     agent_role: str = "coordinator"
     model: str
     retries: int = 0
+    response_mode: str = "plain"
     tool_name: str | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -76,6 +158,8 @@ class RunConfig(BaseModel):
     max_output_chars: int = Field(default=4000, ge=100)
     multi_agent: bool = False
     enable_repair: bool = True
+    structured_mode: StructuredMode = "auto"
+    strict_tool_schema: bool = False
     temperature: float = 0.0
     db_path: Path | None = None
 

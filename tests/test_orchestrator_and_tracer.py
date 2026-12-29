@@ -140,41 +140,55 @@ def test_orchestrator_feeds_tool_error_as_observation(tmp_path: Path) -> None:
     assert [s["status"] for s in steps] == ["tool_error", "ok", "ok"]
 
 
-def test_openai_compat_client_falls_back_without_response_format() -> None:
-    import httpx
-    from harness.llm import OpenAICompatClient
+def test_tracer_migrates_legacy_db_columns(tmp_path: Path) -> None:
+    import sqlite3
 
-    seen_payloads: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        seen_payloads.append(body)
-        if "response_format" in body:
-            return httpx.Response(400, json={"error": "response_format not supported"})
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": '{"thought":"ok","action":"final_answer","final_answer":"hi"}'}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-            },
+    db = tmp_path / "legacy.db"
+    with sqlite3.connect(str(db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                task TEXT NOT NULL,
+                model TEXT NOT NULL,
+                status TEXT NOT NULL,
+                final_answer TEXT,
+                steps INTEGER NOT NULL DEFAULT 0,
+                total_retries INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                total_latency_ms REAL NOT NULL DEFAULT 0.0,
+                sandbox_mode TEXT NOT NULL DEFAULT 'subprocess',
+                multi_agent INTEGER NOT NULL DEFAULT 0,
+                enable_repair INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                step INTEGER NOT NULL,
+                agent_role TEXT NOT NULL,
+                model TEXT NOT NULL,
+                retries INTEGER NOT NULL DEFAULT 0,
+                tool_name TEXT,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL,
+                raw_output TEXT NOT NULL DEFAULT '',
+                error_detail TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO runs (run_id, task, model, status, created_at)
+            VALUES ('old-1', 'legacy task', 'old-model', 'completed', '2026-01-01T00:00:00Z');
+            """
         )
 
-    transport = httpx.MockTransport(handler)
-    with httpx.Client(transport=transport) as http_client:
-        client = OpenAICompatClient(
-            base_url="http://localhost:1234/v1",
-            model="qwen-test",
-            client=http_client,
-        )
-        r1 = client.chat([{"role": "user", "content": "hi"}], json_mode=True)
-        r2 = client.chat([{"role": "user", "content": "again"}], json_mode=True)
-
-    assert len(seen_payloads) == 3  # 1st with json_mode (400), retry without, 2nd call skips json_mode
-    assert "response_format" in seen_payloads[0]
-    assert "response_format" not in seen_payloads[1]
-    assert "response_format" not in seen_payloads[2]
-    assert r1.prompt_tokens == 10
-    assert r2.completion_tokens == 5
+    store = TraceStore(db)
+    row = store.get_run("old-1")
+    assert row is not None
+    assert row["structured_mode"] == "auto"
+    assert store.get_steps("old-1") == []
 
 
 def test_multi_agent_enforces_readonly_permissions(tmp_path: Path) -> None:

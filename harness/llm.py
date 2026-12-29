@@ -6,9 +6,15 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Literal, Protocol, Sequence
 
 import httpx
+
+from harness.schemas import StructuredMode, ToolCallDecision
+
+EffectiveResponseMode = Literal["json_schema", "json_object", "plain"]
+_AUTO_LADDER: tuple[EffectiveResponseMode, ...] = ("json_schema", "json_object", "plain")
+_SYNTAX_FAULTS = frozenset({"think_and_fence", "trailing_comma", "prose_wrapper", "broken_json"})
 
 
 @dataclass
@@ -19,6 +25,7 @@ class LLMResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: float = 0.0
+    response_mode: str = "plain"
 
 
 class LLMClient(Protocol):
@@ -31,6 +38,8 @@ class LLMClient(Protocol):
         messages: list[dict[str, str]],
         *,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
+        structured_mode: StructuredMode | None = None,
     ) -> LLMResponse: ...
 
 
@@ -56,6 +65,7 @@ class OpenAICompatClient:
         api_key: str = "not-needed",
         temperature: float = 0.0,
         timeout_s: float = 60.0,
+        structured_mode: StructuredMode = "auto",
         client: httpx.Client | None = None,
     ) -> None:
         self.base_url = base_url
@@ -64,7 +74,8 @@ class OpenAICompatClient:
         self.api_key = api_key
         self.temperature = temperature
         self.timeout_s = timeout_s
-        self._supports_json_mode = True
+        self.structured_mode: StructuredMode = structured_mode
+        self._cached_mode: EffectiveResponseMode | None = None
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout_s)
 
@@ -73,14 +84,21 @@ class OpenAICompatClient:
             self._client.close()
 
     def _build_payload(
-        self, messages: list[dict[str, str]], *, use_json_mode: bool
+        self,
+        messages: list[dict[str, str]],
+        mode: EffectiveResponseMode,
+        response_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
         }
-        if use_json_mode:
+        if mode == "json_schema":
+            payload["response_format"] = (
+                response_schema or ToolCallDecision.response_format_schema()
+            )
+        elif mode == "json_object":
             payload["response_format"] = {"type": "json_object"}
         return payload
 
@@ -112,21 +130,46 @@ class OpenAICompatClient:
         messages: list[dict[str, str]],
         *,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
+        structured_mode: StructuredMode | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
-        use_json_mode = json_mode and self._supports_json_mode
-        resp = self._post(self._build_payload(messages, use_json_mode=use_json_mode))
+        requested: StructuredMode = structured_mode or self.structured_mode
 
-        # Auto-fallback if the backend rejects response_format={"type": "json_object"}.
-        if use_json_mode and resp.status_code in (400, 422):
-            self._supports_json_mode = False
-            resp = self._post(self._build_payload(messages, use_json_mode=False))
+        if not json_mode or requested == "off":
+            candidates: tuple[EffectiveResponseMode, ...] = ("plain",)
+        elif requested == "schema":
+            candidates = ("json_schema",)
+        elif requested == "json":
+            candidates = ("json_object",)
+        else:
+            start_idx = _AUTO_LADDER.index(self._cached_mode) if self._cached_mode else 0
+            candidates = _AUTO_LADDER[start_idx:]
 
+        effective_mode: EffectiveResponseMode = candidates[0]
+        resp: httpx.Response | None = None
+        for idx, mode in enumerate(candidates):
+            effective_mode = mode
+            resp = self._post(self._build_payload(messages, mode, response_schema))
+            if resp.status_code in (400, 422) and idx + 1 < len(candidates):
+                continue
+            break
+
+        assert resp is not None
         if resp.status_code >= 400:
             body = resp.text[:500]
+            hint = ""
+            if requested in ("schema", "json") and resp.status_code in (400, 422):
+                hint = (
+                    f"\nHint: backend rejected forced structured_mode='{requested}'. "
+                    "Use '--structured-mode auto' to fall back automatically."
+                )
             raise LLMConnectionError(
-                f"LLM server returned HTTP {resp.status_code} from {self.endpoint}: {body}"
+                f"LLM server returned HTTP {resp.status_code} from {self.endpoint}: {body}{hint}"
             )
+
+        if requested == "auto" and json_mode:
+            self._cached_mode = effective_mode
 
         data = resp.json()
         latency_ms = (time.perf_counter() - start) * 1000
@@ -143,6 +186,7 @@ class OpenAICompatClient:
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
             latency_ms=latency_ms,
+            response_mode=effective_mode,
         )
 
 
@@ -568,21 +612,36 @@ class MockLLMClient:
         *,
         model: str = "mock-local-llm",
         inject_faults: bool = True,
+        structured_mode: StructuredMode = "auto",
     ) -> None:
         self.model = model
         self.inject_faults = inject_faults
+        self.structured_mode: StructuredMode = structured_mode
         self._script = list(script) if script is not None else None
         self._script_index = 0
         self.calls = 0
+
+    def _effective_mode(
+        self, json_mode: bool, structured_mode: StructuredMode | None
+    ) -> EffectiveResponseMode:
+        requested = structured_mode or self.structured_mode
+        if not json_mode or requested == "off":
+            return "plain"
+        if requested in ("auto", "schema"):
+            return "json_schema"
+        return "json_object"
 
     def chat(
         self,
         messages: list[dict[str, str]],
         *,
         json_mode: bool = True,
+        response_schema: dict[str, Any] | None = None,
+        structured_mode: StructuredMode | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
         self.calls += 1
+        effective_mode = self._effective_mode(json_mode, structured_mode)
         prompt_text = "\n".join(m.get("content", "") for m in messages)
 
         if self._script is not None:
@@ -594,7 +653,7 @@ class MockLLMClient:
             self._script_index += 1
             content = item(messages) if callable(item) else item
         else:
-            content = self._rule_based_reply(messages)
+            content = self._rule_based_reply(messages, effective_mode=effective_mode)
 
         latency_ms = (time.perf_counter() - start) * 1000
         return LLMResponse(
@@ -602,9 +661,15 @@ class MockLLMClient:
             prompt_tokens=_estimate_tokens(prompt_text),
             completion_tokens=_estimate_tokens(content),
             latency_ms=latency_ms,
+            response_mode=effective_mode,
         )
 
-    def _rule_based_reply(self, messages: list[dict[str, str]]) -> str:
+    def _rule_based_reply(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        effective_mode: EffectiveResponseMode = "plain",
+    ) -> str:
         task_msg = ""
         for msg in messages:
             if msg.get("role") == "user":
@@ -633,8 +698,17 @@ class MockLLMClient:
                 else:
                     clean = dict(step_spec)
 
-                # Inject the configured fault only on the first try of step 0 (not on repair retry).
-                if self.inject_faults and idx == 0 and not is_repair_retry and fault != "none":
+                # Constrained json_schema decoding prevents syntax/wrapper faults up front,
+                # while semantic faults (wrong_arg_type, missing_field, unknown_tool) still
+                # need repair.py to validate and guide recovery.
+                should_inject = (
+                    self.inject_faults
+                    and idx == 0
+                    and not is_repair_retry
+                    and fault != "none"
+                    and not (effective_mode == "json_schema" and fault in _SYNTAX_FAULTS)
+                )
+                if should_inject:
                     return _wrap_fault(clean, fault)
                 return json.dumps(clean)
 
