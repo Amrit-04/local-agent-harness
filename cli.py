@@ -10,10 +10,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from benchmarks.run_bench import run_comparison_benchmark
+from benchmarks.run_bench import format_markdown_table, run_comparison_benchmark
 from harness.llm import LLMClient, LLMConnectionError, MockLLMClient, OpenAICompatClient
 from harness.orchestrator import AgentOrchestrator
-from harness.schemas import RunConfig, StepTrace
+from harness.schemas import RunConfig, StepTrace, StructuredMode
 from harness.tracer import TraceStore
 
 app = typer.Typer(
@@ -61,6 +61,11 @@ def run(
     timeout_s: float = typer.Option(
         15.0, "--timeout", help="Sandbox execution timeout in seconds."
     ),
+    structured_mode: StructuredMode = typer.Option(
+        "auto",
+        "--structured-mode",
+        help="Constrained decoding ladder: auto, schema, json, or off.",
+    ),
     no_repair: bool = typer.Option(
         False, "--no-repair", help="Disable JSON extraction/cleanup and retry repair."
     ),
@@ -77,13 +82,18 @@ def run(
     """Run an agent task with tool-calling, sandboxing, self-repair, and tracing."""
     client: LLMClient
     if mock:
-        client = MockLLMClient(model="mock-local-llm", inject_faults=True)
+        client = MockLLMClient(
+            model="mock-local-llm",
+            inject_faults=True,
+            structured_mode=structured_mode,
+        )
     else:
         client = OpenAICompatClient(
             base_url=base_url,
             model=model,
             api_key=api_key,
             temperature=0.0,
+            structured_mode=structured_mode,
         )
 
     config = RunConfig(
@@ -97,6 +107,7 @@ def run(
         timeout_s=timeout_s,
         multi_agent=multi_agent,
         enable_repair=not no_repair,
+        structured_mode=structured_mode,
         db_path=db,
     )
 
@@ -107,7 +118,8 @@ def run(
         err_note = f" | {step.error_detail}" if step.error_detail else ""
         console.print(
             f"[dim]step {step.step}[/dim] [{style}]{step.status:<10}[/{style}] "
-            f"[cyan]{step.agent_role}[/cyan] -> {tool_label}{retry_note} "
+            f"[cyan]{step.agent_role}[/cyan] -> {tool_label} "
+            f"[dim]({step.response_mode})[/dim]{retry_note} "
             f"({step.latency_ms:.1f} ms){err_note}"
         )
 
@@ -151,6 +163,7 @@ def trace(
     table.add_column("Step", justify="right", style="dim")
     table.add_column("Role", style="cyan")
     table.add_column("Action / Tool")
+    table.add_column("Mode", style="dim")
     table.add_column("Retries", justify="right")
     table.add_column("Tokens", justify="right")
     table.add_column("Latency (ms)", justify="right")
@@ -166,6 +179,7 @@ def trace(
             str(row["step"]),
             str(row["agent_role"]),
             str(row["tool_name"] or "final_answer"),
+            str(row.get("response_mode") or "unknown"),
             str(row["retries"]),
             str(tokens),
             f"{float(row['latency_ms']):.1f}",
@@ -221,6 +235,17 @@ def runs(
 
 @app.command()
 def bench(
+    modes: str = typer.Option(
+        "off,repair,schema_repair",
+        "--modes",
+        help="Comma-separated modes: off, repair, schema_repair.",
+    ),
+    max_tasks: Optional[int] = typer.Option(
+        None, "--max-tasks", help="Run only the first N tasks from tasks.yaml."
+    ),
+    save_md: bool = typer.Option(
+        False, "--save-md", help="Print a copy-pasteable Markdown summary table."
+    ),
     base_url: str = typer.Option(
         "http://localhost:1234/v1", "--base-url", help="OpenAI-compatible API base URL."
     ),
@@ -241,15 +266,17 @@ def bench(
         15.0, "--timeout", help="Sandbox timeout per execution in seconds."
     ),
     mock: bool = typer.Option(
-        False, "--mock", help="Run deterministic offline self-repair regression check."
+        False, "--mock", help="Run deterministic offline regression check."
     ),
     db: Optional[Path] = typer.Option(
         None, "--db", help="Path to SQLite trace database."
     ),
 ) -> None:
-    """Run the 12-task benchmark comparing with-repair vs. without-repair."""
+    """Run the benchmark matrix comparing off, repair, and schema_repair modes."""
     try:
         report, report_path = run_comparison_benchmark(
+            modes=modes,
+            max_tasks=max_tasks,
             db_path=db,
             sandbox_mode=sandbox,
             mock=mock,
@@ -260,61 +287,76 @@ def bench(
             max_retries=max_retries,
             timeout_s=timeout_s,
         )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
     except LLMConnectionError as exc:
         console.print(Panel(str(exc), title="LLM Connection Error", border_style="red"))
         raise typer.Exit(code=1)
 
     source_label = (
-        "MOCK SELF-REPAIR REGRESSION CHECK (not real LLM performance)"
+        "MOCK REGRESSION CHECK (not real LLM performance)"
         if mock
         else f"REAL LOCAL LLM ({model})"
     )
-    wr = report["with_repair"]
-    nr = report["without_repair"]
+    table = Table(title=f"Benchmark Matrix — {source_label}")
+    table.add_column("Mode", style="bold")
+    table.add_column("Structured", style="cyan")
+    table.add_column("Repair")
+    table.add_column("Passed", justify="right")
+    table.add_column("Pass Rate", justify="right")
+    table.add_column("Repaired Steps", justify="right")
+    table.add_column("Avg Retries", justify="right")
+    table.add_column("Avg Latency (ms)", justify="right")
+    table.add_column("Total Tokens", justify="right")
 
-    table = Table(title=f"Benchmark Summary — {source_label}")
-    table.add_column("Metric")
-    table.add_column("With Repair", justify="right", style="green")
-    table.add_column("Without Repair", justify="right", style="yellow")
-
-    table.add_row(
-        "Tasks Passed",
-        f"{wr['tasks_passed']}/{wr['tasks_total']} ({wr['pass_rate'] * 100:.1f}%)",
-        f"{nr['tasks_passed']}/{nr['tasks_total']} ({nr['pass_rate'] * 100:.1f}%)",
-    )
-    table.add_row(
-        "Repair Recovery Rate",
-        f"{wr['repair_recovery_rate'] * 100:.1f}%",
-        f"{nr['repair_recovery_rate'] * 100:.1f}%",
-    )
-    table.add_row(
-        "Repaired Steps",
-        str(wr["repaired_steps"]),
-        str(nr["repaired_steps"]),
-    )
-    table.add_row(
-        "Failed Steps",
-        str(wr["failed_steps"]),
-        str(nr["failed_steps"]),
-    )
-    table.add_row(
-        "Avg Retries / Task",
-        f"{wr['avg_retries_per_task']:.2f}",
-        f"{nr['avg_retries_per_task']:.2f}",
-    )
-    table.add_row(
-        "Avg Latency / Task (ms)",
-        f"{wr['avg_latency_ms']:.1f}",
-        f"{nr['avg_latency_ms']:.1f}",
-    )
-    table.add_row(
-        "Total Tokens",
-        str(wr["total_tokens"]),
-        str(nr["total_tokens"]),
-    )
+    for m in report["modes"]:
+        pass_style = "green" if m["pass_rate"] >= 0.99 else ("yellow" if m["pass_rate"] >= 0.5 else "red")
+        table.add_row(
+            str(m["mode"]),
+            str(m["structured_mode"]),
+            "on" if m["enable_repair"] else "off",
+            f"{m['tasks_passed']}/{m['tasks_total']}",
+            f"[{pass_style}]{m['pass_rate'] * 100:.1f}%[/{pass_style}]",
+            str(m["repaired_steps"]),
+            f"{m['avg_retries']:.2f}",
+            f"{m['avg_latency_ms']:.1f}",
+            str(m["total_tokens"]),
+        )
 
     console.print(table)
+    rescued = [d for d in report["task_diffs"] if d["rescued"]]
+    if rescued:
+        console.print(
+            f"[dim]Tasks differing across modes ({len(rescued)}): "
+            + ", ".join(d["task_id"] for d in rescued)
+            + "[/dim]"
+        )
     console.print(f"[dim]Report written to: {report_path}[/dim]")
+    if save_md:
+        console.print()
+        console.print(format_markdown_table(report))
+
+
+@app.command()
+def view(
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite trace database."
+    ),
+    host: str = typer.Option(
+        "127.0.0.1", "--host", help="Bind host (defaults to loopback only)."
+    ),
+    port: int = typer.Option(8765, "--port", help="Port for the local trace viewer."),
+) -> None:
+    """Launch the read-only local FastAPI trace viewer."""
+    try:
+        from harness.viewer import serve
+    except ImportError:
+        console.print("Install viewer extras with: uv sync --extra viewer")
+        raise typer.Exit(code=1)
+
+    console.print(f"Serving read-only trace viewer at http://{host}:{port}")
+    serve(db_path=db, host=host, port=port)
 
 
 if __name__ == "__main__":

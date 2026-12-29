@@ -1,4 +1,4 @@
-"""Benchmark runner comparing with-repair vs. without-repair on deterministic tasks."""
+"""Benchmark runner comparing scaffold modes (off, repair, schema_repair) on deterministic tasks."""
 
 from __future__ import annotations
 
@@ -15,20 +15,50 @@ import yaml
 from harness.llm import LLMClient, MockLLMClient, OpenAICompatClient
 from harness.orchestrator import AgentOrchestrator
 from harness.sandbox import SandboxExecutor, make_sandbox
-from harness.schemas import RunConfig, RunSummary
+from harness.schemas import RunConfig, RunSummary, StructuredMode
 from harness.tracer import TraceStore, get_default_db_path
 
 DEFAULT_TASKS_PATH = Path(__file__).resolve().parent / "tasks.yaml"
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
+BENCH_MODE_SPECS: dict[str, tuple[StructuredMode, bool]] = {
+    "off": ("off", False),
+    "repair": ("json", True),
+    "schema_repair": ("auto", True),
+}
+DEFAULT_BENCH_MODES = ("off", "repair", "schema_repair")
 
-def load_tasks(tasks_path: Path | None = None) -> list[dict[str, Any]]:
+
+def parse_modes(modes_str: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Parse and validate requested benchmark mode names."""
+    if modes_str is None:
+        return list(DEFAULT_BENCH_MODES)
+    raw_items = modes_str.split(",") if isinstance(modes_str, str) else list(modes_str)
+    parsed = [m.strip() for m in raw_items if m.strip()]
+    if not parsed:
+        raise ValueError("At least one benchmark mode must be specified.")
+    invalid = [m for m in parsed if m not in BENCH_MODE_SPECS]
+    if invalid:
+        allowed = ", ".join(BENCH_MODE_SPECS)
+        raise ValueError(f"Unknown benchmark mode(s): {', '.join(invalid)}. Allowed: {allowed}.")
+    # Preserve order while deduplicating.
+    return list(dict.fromkeys(parsed))
+
+
+def load_tasks(
+    tasks_path: Path | None = None, *, max_tasks: int | None = None
+) -> list[dict[str, Any]]:
     """Load benchmark task definitions from YAML."""
     path = tasks_path or DEFAULT_TASKS_PATH
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
         raise ValueError(f"Invalid benchmark tasks file: {path}")
-    return data["tasks"]
+    tasks = data["tasks"]
+    if max_tasks is not None:
+        if max_tasks < 1:
+            raise ValueError("max_tasks must be >= 1.")
+        tasks = tasks[:max_tasks]
+    return tasks
 
 
 def verify_task(
@@ -54,19 +84,7 @@ def verify_task(
         tolerance = float(verifier.get("tolerance", 1e-3))
         nums = [float(m) for m in _NUMBER_RE.findall(answer)]
         ok = any(abs(val - expected) <= tolerance for val in nums)
-        return (
-            ok,
-            f"expected ~{expected} (±{tolerance}), got {answer!r}" if not ok else "ok",
-        )
-
-    if vtype == "file_contains":
-        target = workspace_dir / str(verifier["path"])
-        if not target.exists():
-            return False, f"missing file {verifier['path']!r}"
-        content = target.read_text(encoding="utf-8")
-        expected = str(verifier["expected"])
-        ok = expected in content
-        return ok, f"file missing substring {expected!r}" if not ok else "ok"
+        return ok, f"expected ~{expected} (±{tolerance}), got {answer!r}" if not ok else "ok"
 
     if vtype == "file_json_equals":
         target = workspace_dir / str(verifier["path"])
@@ -97,7 +115,7 @@ def _prepare_workspace(files: dict[str, str], workspace_dir: Path) -> None:
 
 def run_suite(
     *,
-    enable_repair: bool,
+    mode: str,
     tasks: list[dict[str, Any]],
     tracer: TraceStore,
     sandbox_mode: str = "subprocess",
@@ -109,8 +127,8 @@ def run_suite(
     max_retries: int = 3,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """Run all benchmark tasks in one mode (repair on or off) and return structured results."""
-    mode_label = "with_repair" if enable_repair else "without_repair"
+    """Run all tasks under a single benchmark mode and return structured metrics."""
+    structured_mode, enable_repair = BENCH_MODE_SPECS[mode]
     sandbox = make_sandbox(sandbox_mode)
     results: list[dict[str, Any]] = []
     run_ids: list[str] = []
@@ -119,16 +137,20 @@ def run_suite(
         task_id = str(task["id"])
         fault = str(task.get("mock_fault", "none"))
         raw_prompt = str(task["prompt"])
-        # Embed a deterministic tag only in mock mode so real LLMs see pure task prompts.
+        # Embed deterministic task/fault tag only in mock mode so real LLMs see pure prompts.
         prompt = f"[BENCH:{task_id}:fault={fault}] {raw_prompt}" if mock else raw_prompt
 
-        with tempfile.TemporaryDirectory(prefix=f"lah-bench-{task_id}-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix=f"lah-bench-{mode}-{task_id}-") as tmpdir:
             ws = Path(tmpdir)
             _prepare_workspace(task.get("files") or {}, ws)
 
             client: LLMClient
             if mock:
-                client = MockLLMClient(model="mock-local-llm", inject_faults=True)
+                client = MockLLMClient(
+                    model="mock-local-llm",
+                    inject_faults=True,
+                    structured_mode=structured_mode,
+                )
             else:
                 client = OpenAICompatClient(
                     base_url=base_url,
@@ -136,6 +158,7 @@ def run_suite(
                     api_key=api_key,
                     temperature=0.0,
                     timeout_s=max(timeout_s, 60.0),
+                    structured_mode=structured_mode,
                 )
 
             cfg = RunConfig(
@@ -148,11 +171,11 @@ def run_suite(
                 workspace_dir=ws,
                 timeout_s=timeout_s,
                 enable_repair=enable_repair,
+                structured_mode=structured_mode,
                 db_path=tracer.db_path,
             )
             orch = AgentOrchestrator(client, cfg, tracer=tracer, sandbox=sandbox)
-            mode_tag = "on" if enable_repair else "off"
-            rid = f"bench-{mode_tag}-{task_id[:10]}-{uuid.uuid4().hex[:6]}"
+            rid = f"bench-{mode}-{task_id[:10]}-{uuid.uuid4().hex[:6]}"
             try:
                 summary = orch.run(prompt, run_id=rid)
             finally:
@@ -181,9 +204,10 @@ def run_suite(
     passed_count = sum(1 for r in results if r["passed"])
     total = len(results)
     return {
-        "mode": mode_label,
+        "mode": mode,
+        "structured_mode": structured_mode,
         "enable_repair": enable_repair,
-        "mock": mock,
+        "is_mock": mock,
         "model": "mock-local-llm" if mock else model,
         "tasks_total": total,
         "tasks_passed": passed_count,
@@ -192,7 +216,7 @@ def run_suite(
         "failed_steps": agg["failed_steps"],
         "repair_recovery_rate": agg["repair_recovery_rate"],
         "total_retries": agg["total_retries"],
-        "avg_retries_per_task": agg["avg_retries_per_run"],
+        "avg_retries": agg["avg_retries_per_run"],
         "total_tokens": agg["total_tokens"],
         "avg_latency_ms": agg["avg_latency_ms"],
         "total_latency_ms": agg["total_latency_ms"],
@@ -200,8 +224,51 @@ def run_suite(
     }
 
 
+def _build_task_diffs(
+    tasks: list[dict[str, Any]], mode_summaries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    by_mode = {
+        m["mode"]: {r["task_id"]: r for r in m["results"]} for m in mode_summaries
+    }
+    diffs: list[dict[str, Any]] = []
+    for task in tasks:
+        tid = str(task["id"])
+        outcomes = {mode: bool(rows[tid]["passed"]) for mode, rows in by_mode.items()}
+        diffs.append(
+            {
+                "task_id": tid,
+                "category": task.get("category", ""),
+                "outcomes": outcomes,
+                "rescued": len(set(outcomes.values())) > 1,
+            }
+        )
+    return diffs
+
+
+def format_markdown_table(report: dict[str, Any]) -> str:
+    """Render a copy-pasteable Markdown summary table for the benchmark report."""
+    lines = [
+        "| Mode | Structured | Repair | Pass Rate | Passed/Total | Repaired Steps | Avg Retries | Avg Latency (ms) | Total Tokens |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for m in report["modes"]:
+        lines.append(
+            f"| `{m['mode']}` | `{m['structured_mode']}` | "
+            f"{'on' if m['enable_repair'] else 'off'} | "
+            f"{m['pass_rate'] * 100:.1f}% | "
+            f"{m['tasks_passed']}/{m['tasks_total']} | "
+            f"{m['repaired_steps']} | "
+            f"{m['avg_retries']:.2f} | "
+            f"{m['avg_latency_ms']:.1f} | "
+            f"{m['total_tokens']} |"
+        )
+    return "\n".join(lines)
+
+
 def run_comparison_benchmark(
     *,
+    modes: str | list[str] | tuple[str, ...] | None = None,
+    max_tasks: int | None = None,
     tasks_path: Path | None = None,
     db_path: Path | None = None,
     report_dir: Path | None = None,
@@ -214,51 +281,43 @@ def run_comparison_benchmark(
     max_retries: int = 3,
     timeout_s: float = 15.0,
 ) -> tuple[dict[str, Any], Path]:
-    """Run both with-repair and without-repair suites and save a JSON report."""
-    tasks = load_tasks(tasks_path)
+    """Run the multi-mode benchmark matrix and save a JSON report."""
+    selected_modes = parse_modes(modes)
+    tasks = load_tasks(tasks_path, max_tasks=max_tasks)
     resolved_db = db_path or get_default_db_path()
     tracer = TraceStore(resolved_db)
 
-    with_repair = run_suite(
-        enable_repair=True,
-        tasks=tasks,
-        tracer=tracer,
-        sandbox_mode=sandbox_mode,
-        mock=mock,
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        max_steps=max_steps,
-        max_retries=max_retries,
-        timeout_s=timeout_s,
-    )
-    without_repair = run_suite(
-        enable_repair=False,
-        tasks=tasks,
-        tracer=tracer,
-        sandbox_mode=sandbox_mode,
-        mock=mock,
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        max_steps=max_steps,
-        max_retries=max_retries,
-        timeout_s=timeout_s,
-    )
+    mode_summaries = [
+        run_suite(
+            mode=mode,
+            tasks=tasks,
+            tracer=tracer,
+            sandbox_mode=sandbox_mode,
+            mock=mock,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            max_steps=max_steps,
+            max_retries=max_retries,
+            timeout_s=timeout_s,
+        )
+        for mode in selected_modes
+    ]
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report = {
         "timestamp": ts,
+        "is_mock": mock,
         "source": "mock_regression" if mock else "real_local_llm",
         "sandbox_mode": sandbox_mode,
         "model": "mock-local-llm" if mock else model,
-        "with_repair": with_repair,
-        "without_repair": without_repair,
+        "modes": mode_summaries,
+        "task_diffs": _build_task_diffs(tasks, mode_summaries),
     }
 
     out_dir = report_dir or resolved_db.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = out_dir / f"bench_{'mock' if mock else 'real'}_{ts}.json"
+    report_path = out_dir / f"bench_{ts}.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report, report_path
 
@@ -266,7 +325,4 @@ def run_comparison_benchmark(
 if __name__ == "__main__":
     data, path = run_comparison_benchmark(mock=True)
     print(f"Saved report to {path}")
-    print(
-        f"with_repair: {data['with_repair']['tasks_passed']}/{data['with_repair']['tasks_total']} | "
-        f"without_repair: {data['without_repair']['tasks_passed']}/{data['without_repair']['tasks_total']}"
-    )
+    print(format_markdown_table(data))
