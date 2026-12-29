@@ -168,9 +168,6 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools.keys())
 
-    def specs(self) -> list[ToolSpec]:
-        return list(self._tools.values())
-
     def subset(self, allowed_names: list[str] | set[str]) -> ToolRegistry:
         """Return a new registry containing only the specified tool names."""
         allowed = set(allowed_names)
@@ -297,10 +294,7 @@ def build_default_registry(
         parts: list[str] = []
         if res.stdout:
             parts.append(res.stdout.rstrip("\n"))
-        if res.stderr and not res.ok:
-            # Error field carries stderr detail; include concise stdout separately.
-            pass
-        elif res.stderr:
+        if res.stderr and res.ok:
             parts.append(f"[stderr]\n{res.stderr.rstrip()}")
         output = "\n".join(parts)
         return ToolExecutionResult(

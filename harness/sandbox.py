@@ -143,6 +143,53 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _wait_and_collect(
+    proc: subprocess.Popen[str],
+    timeout_s: float,
+    max_output_chars: int,
+    *,
+    on_timeout: Any = None,
+) -> tuple[str, str, bool, bool]:
+    """Drain stdout/stderr with bounded buffers, enforce timeout, and truncate."""
+    stdout_bucket: dict[str, Any] = {"text": "", "total": 0}
+    stderr_bucket: dict[str, Any] = {"text": "", "total": 0}
+    t_out = threading.Thread(
+        target=_drain_stream, args=(proc.stdout, max_output_chars, stdout_bucket), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_drain_stream, args=(proc.stderr, max_output_chars, stderr_bucket), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if on_timeout is not None:
+            on_timeout()
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+
+    raw_out = stdout_bucket["text"]
+    raw_err = stderr_bucket["text"]
+    truncated = False
+    if stdout_bucket["total"] > len(raw_out):
+        raw_out += TRUNCATION_MARKER.format(omitted=stdout_bucket["total"] - len(raw_out))
+        truncated = True
+    if stderr_bucket["total"] > len(raw_err):
+        raw_err += TRUNCATION_MARKER.format(omitted=stderr_bucket["total"] - len(raw_err))
+        truncated = True
+    return raw_out, raw_err, truncated, timed_out
+
+
 class SubprocessSandbox(SandboxExecutor):
     """Default isolated subprocess sandbox running ``python -I -c <code>``."""
 
@@ -193,40 +240,9 @@ class SubprocessSandbox(SandboxExecutor):
                 duration_ms=(time.perf_counter() - start) * 1000,
             )
 
-        stdout_bucket: dict[str, Any] = {"text": "", "total": 0}
-        stderr_bucket: dict[str, Any] = {"text": "", "total": 0}
-        t_out = threading.Thread(
-            target=_drain_stream, args=(proc.stdout, max_output_chars, stdout_bucket), daemon=True
+        raw_out, raw_err, truncated, timed_out = _wait_and_collect(
+            proc, timeout_s, max_output_chars
         )
-        t_err = threading.Thread(
-            target=_drain_stream, args=(proc.stderr, max_output_chars, stderr_bucket), daemon=True
-        )
-        t_out.start()
-        t_err.start()
-
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
-
-        raw_out = stdout_bucket["text"]
-        raw_err = stderr_bucket["text"]
-        truncated = False
-        if stdout_bucket["total"] > len(raw_out):
-            raw_out += TRUNCATION_MARKER.format(omitted=stdout_bucket["total"] - len(raw_out))
-            truncated = True
-        if stderr_bucket["total"] > len(raw_err):
-            raw_err += TRUNCATION_MARKER.format(omitted=stderr_bucket["total"] - len(raw_err))
-            truncated = True
 
         duration_ms = (time.perf_counter() - start) * 1000
         if timed_out:
@@ -370,48 +386,15 @@ class DockerSandbox(SandboxExecutor):
                 duration_ms=(time.perf_counter() - start) * 1000,
             )
 
-        stdout_bucket: dict[str, Any] = {"text": "", "total": 0}
-        stderr_bucket: dict[str, Any] = {"text": "", "total": 0}
-        t_out = threading.Thread(
-            target=_drain_stream, args=(proc.stdout, max_output_chars, stdout_bucket), daemon=True
-        )
-        t_err = threading.Thread(
-            target=_drain_stream, args=(proc.stderr, max_output_chars, stderr_bucket), daemon=True
-        )
-        t_out.start()
-        t_err.start()
-
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        def _kill_container() -> None:
             try:
-                subprocess.run(
-                    ["docker", "kill", container_name],
-                    capture_output=True,
-                    timeout=5,
-                )
+                subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=5)
             except Exception:
                 pass
-            _kill_process_tree(proc)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
 
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
-
-        raw_out = stdout_bucket["text"]
-        raw_err = stderr_bucket["text"]
-        truncated = False
-        if stdout_bucket["total"] > len(raw_out):
-            raw_out += TRUNCATION_MARKER.format(omitted=stdout_bucket["total"] - len(raw_out))
-            truncated = True
-        if stderr_bucket["total"] > len(raw_err):
-            raw_err += TRUNCATION_MARKER.format(omitted=stderr_bucket["total"] - len(raw_err))
-            truncated = True
+        raw_out, raw_err, truncated, timed_out = _wait_and_collect(
+            proc, timeout_s, max_output_chars, on_timeout=_kill_container
+        )
 
         duration_ms = (time.perf_counter() - start) * 1000
         if timed_out:

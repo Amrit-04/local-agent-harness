@@ -27,10 +27,7 @@ class RepairValidationError(ValueError):
 
 def strip_think_blocks(raw: str) -> str:
     """Remove <think>...</think> reasoning blocks emitted by small reasoning models."""
-    cleaned = _THINK_BLOCK_RE.sub("", raw)
-    # Also handle an unclosed leading <think> block if a closing tag was truncated
-    # only when a JSON object appears after </think>-less content? Keep conservative:
-    return cleaned.strip()
+    return _THINK_BLOCK_RE.sub("", raw).strip()
 
 
 def _strip_code_fences(text: str) -> str:
