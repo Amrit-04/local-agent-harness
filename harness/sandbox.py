@@ -9,9 +9,8 @@ import sys
 import threading
 import time
 import uuid
-from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel
 
@@ -28,8 +27,7 @@ def truncate_text(text: str, max_chars: int) -> tuple[str, bool]:
     """Truncate text to at most ``max_chars`` characters with an explicit marker."""
     if len(text) <= max_chars:
         return text, False
-    omitted = len(text) - max_chars
-    return text[:max_chars] + TRUNCATION_MARKER.format(omitted=omitted), True
+    return text[:max_chars] + TRUNCATION_MARKER.format(omitted=len(text) - max_chars), True
 
 
 class SandboxResult(BaseModel):
@@ -45,12 +43,11 @@ class SandboxResult(BaseModel):
     error: str | None = None
 
 
-class SandboxExecutor(ABC):
-    """Abstract interface for isolated code execution backends."""
+class SandboxExecutor(Protocol):
+    """Protocol implemented by isolated code execution backends."""
 
-    mode: str = "abstract"
+    mode: str
 
-    @abstractmethod
     def execute(
         self,
         code: str,
@@ -58,8 +55,7 @@ class SandboxExecutor(ABC):
         *,
         timeout_s: float = 15.0,
         max_output_chars: int = 4000,
-    ) -> SandboxResult:
-        """Execute a Python snippet inside ``workspace_dir`` with limits."""
+    ) -> SandboxResult: ...
 
 
 def build_minimal_env() -> dict[str, str]:
@@ -70,15 +66,12 @@ def build_minimal_env() -> dict[str, str]:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1",
     }
-    # Windows Python requires SystemRoot to initialize Winsock / Crypto / encodings cleanly.
     if os.name == "nt":
         for key in ("SystemRoot", "SYSTEMROOT"):
-            val = os.environ.get(key)
-            if val:
+            if val := os.environ.get(key):
                 env[key] = val
                 break
-        comspec = os.environ.get("COMSPEC")
-        if comspec:
+        if comspec := os.environ.get("COMSPEC"):
             env["COMSPEC"] = comspec
     return env
 
@@ -90,15 +83,11 @@ def _drain_stream(stream: Any, max_chars: int, out_bucket: dict[str, Any]) -> No
     kept = 0
     total = 0
     try:
-        while True:
-            data = stream.read(4096)
-            if not data:
-                break
+        while data := stream.read(4096):
             total += len(data)
             if kept < cap:
-                remaining = cap - kept
-                chunks.append(data[:remaining])
-                kept += min(len(data), remaining)
+                chunks.append(data[: cap - kept])
+                kept += min(len(data), cap - kept)
     except Exception:
         pass
     finally:
@@ -110,27 +99,26 @@ def _drain_stream(stream: Any, max_chars: int, out_bucket: dict[str, Any]) -> No
     out_bucket["total"] = total
 
 
-def _make_posix_preexec(cpu_seconds: int, memory_mb: int) -> Any:
-    """Create a preexec_fn applying Linux/POSIX soft resource limits when available."""
+def _make_posix_preexec(cpu_seconds: int, memory_mb: int) -> Callable[[], None]:
+    """Apply Linux soft CPU/memory limits inside child process when supported."""
 
     def _apply_limits() -> None:
         if resource is None or not sys.platform.startswith("linux"):
             return
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
-        except (ValueError, OSError):
-            pass
-        try:
-            mem_bytes = memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except (ValueError, OSError):
-            pass
+        for limit_kind, pair in (
+            (resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1)),
+            (resource.RLIMIT_AS, (memory_mb * 1024 * 1024, memory_mb * 1024 * 1024)),
+        ):
+            try:
+                resource.setrlimit(limit_kind, pair)
+            except (ValueError, OSError):
+                pass
 
     return _apply_limits
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Terminate a subprocess and its process group on POSIX (or kill fallback on Windows)."""
+    """Terminate a subprocess and its process group on POSIX (or kill on Windows)."""
     if os.name == "posix":
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -143,14 +131,17 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _wait_and_collect(
+def _collect_result(
     proc: subprocess.Popen[str],
+    *,
     timeout_s: float,
     max_output_chars: int,
-    *,
-    on_timeout: Any = None,
-) -> tuple[str, str, bool, bool]:
-    """Drain stdout/stderr with bounded buffers, enforce timeout, and truncate."""
+    start: float,
+    timeout_error: str,
+    exit_prefix: str,
+    on_timeout: Callable[[], None] | None = None,
+) -> SandboxResult:
+    """Drain stdout/stderr safely, enforce wall-clock timeout, and build SandboxResult."""
     stdout_bucket: dict[str, Any] = {"text": "", "total": 0}
     stderr_bucket: dict[str, Any] = {"text": "", "total": 0}
     t_out = threading.Thread(
@@ -178,8 +169,7 @@ def _wait_and_collect(
     t_out.join(timeout=2)
     t_err.join(timeout=2)
 
-    raw_out = stdout_bucket["text"]
-    raw_err = stderr_bucket["text"]
+    raw_out, raw_err = stdout_bucket["text"], stderr_bucket["text"]
     truncated = False
     if stdout_bucket["total"] > len(raw_out):
         raw_out += TRUNCATION_MARKER.format(omitted=stdout_bucket["total"] - len(raw_out))
@@ -187,10 +177,33 @@ def _wait_and_collect(
     if stderr_bucket["total"] > len(raw_err):
         raw_err += TRUNCATION_MARKER.format(omitted=stderr_bucket["total"] - len(raw_err))
         truncated = True
-    return raw_out, raw_err, truncated, timed_out
+
+    duration_ms = (time.perf_counter() - start) * 1000
+    if timed_out:
+        return SandboxResult(
+            ok=False,
+            stdout=raw_out,
+            stderr=raw_err,
+            exit_code=proc.returncode,
+            duration_ms=duration_ms,
+            truncated=truncated,
+            timed_out=True,
+            error=timeout_error,
+        )
+
+    ok = proc.returncode == 0
+    return SandboxResult(
+        ok=ok,
+        stdout=raw_out,
+        stderr=raw_err,
+        exit_code=proc.returncode,
+        duration_ms=duration_ms,
+        truncated=truncated,
+        error=None if ok else (raw_err.strip() or f"{exit_prefix} {proc.returncode}."),
+    )
 
 
-class SubprocessSandbox(SandboxExecutor):
+class SubprocessSandbox:
     """Default isolated subprocess sandbox running ``python -I -c <code>``."""
 
     mode = "subprocess"
@@ -210,12 +223,9 @@ class SubprocessSandbox(SandboxExecutor):
         resolved_ws = workspace_dir.resolve()
         resolved_ws.mkdir(parents=True, exist_ok=True)
 
-        cmd = [sys.executable, "-I", "-c", code]
-        env = build_minimal_env()
-
         popen_kwargs: dict[str, Any] = {
             "cwd": str(resolved_ws),
-            "env": env,
+            "env": build_minimal_env(),
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "stdin": subprocess.DEVNULL,
@@ -225,14 +235,13 @@ class SubprocessSandbox(SandboxExecutor):
         }
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
-            cpu_limit = max(1, int(timeout_s) + 2)
             popen_kwargs["preexec_fn"] = _make_posix_preexec(
-                cpu_seconds=cpu_limit,
+                cpu_seconds=max(1, int(timeout_s) + 2),
                 memory_mb=self.memory_limit_mb,
             )
 
         try:
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+            proc = subprocess.Popen([sys.executable, "-I", "-c", code], **popen_kwargs)
         except OSError as exc:
             return SandboxResult(
                 ok=False,
@@ -240,33 +249,13 @@ class SubprocessSandbox(SandboxExecutor):
                 duration_ms=(time.perf_counter() - start) * 1000,
             )
 
-        raw_out, raw_err, truncated, timed_out = _wait_and_collect(
-            proc, timeout_s, max_output_chars
-        )
-
-        duration_ms = (time.perf_counter() - start) * 1000
-        if timed_out:
-            return SandboxResult(
-                ok=False,
-                stdout=raw_out,
-                stderr=raw_err,
-                exit_code=proc.returncode,
-                duration_ms=duration_ms,
-                truncated=truncated,
-                timed_out=True,
-                error=f"Execution timed out after {timeout_s:.1f}s and was terminated.",
-            )
-
-        ok = proc.returncode == 0
-        error_msg = None if ok else (raw_err.strip() or f"Process exited with code {proc.returncode}.")
-        return SandboxResult(
-            ok=ok,
-            stdout=raw_out,
-            stderr=raw_err,
-            exit_code=proc.returncode,
-            duration_ms=duration_ms,
-            truncated=truncated,
-            error=error_msg,
+        return _collect_result(
+            proc,
+            timeout_s=timeout_s,
+            max_output_chars=max_output_chars,
+            start=start,
+            timeout_error=f"Execution timed out after {timeout_s:.1f}s and was terminated.",
+            exit_prefix="Process exited with code",
         )
 
 
@@ -282,7 +271,6 @@ def build_docker_cmd(
     container_name: str | None = None,
 ) -> list[str]:
     """Build the hardened ``docker run`` command list for executing Python code."""
-    resolved_ws = str(workspace_dir.resolve())
     cmd = [
         "docker",
         "run",
@@ -301,7 +289,7 @@ def build_docker_cmd(
     cmd.extend(
         [
             "-v",
-            f"{resolved_ws}:/workspace:rw",
+            f"{workspace_dir.resolve()}:/workspace:rw",
             "-w",
             "/workspace",
             image,
@@ -314,7 +302,7 @@ def build_docker_cmd(
     return cmd
 
 
-class DockerSandbox(SandboxExecutor):
+class DockerSandbox:
     """Hardened Docker container sandbox for executing untrusted Python code."""
 
     mode = "docker"
@@ -374,9 +362,7 @@ class DockerSandbox(SandboxExecutor):
         except FileNotFoundError:
             return SandboxResult(
                 ok=False,
-                error=(
-                    "Docker CLI not found. Install Docker or run with '--sandbox subprocess'."
-                ),
+                error="Docker CLI not found. Install Docker or run with '--sandbox subprocess'.",
                 duration_ms=(time.perf_counter() - start) * 1000,
             )
         except OSError as exc:
@@ -392,33 +378,14 @@ class DockerSandbox(SandboxExecutor):
             except Exception:
                 pass
 
-        raw_out, raw_err, truncated, timed_out = _wait_and_collect(
-            proc, timeout_s, max_output_chars, on_timeout=_kill_container
-        )
-
-        duration_ms = (time.perf_counter() - start) * 1000
-        if timed_out:
-            return SandboxResult(
-                ok=False,
-                stdout=raw_out,
-                stderr=raw_err,
-                exit_code=proc.returncode,
-                duration_ms=duration_ms,
-                truncated=truncated,
-                timed_out=True,
-                error=f"Docker execution timed out after {timeout_s:.1f}s; container killed.",
-            )
-
-        ok = proc.returncode == 0
-        error_msg = None if ok else (raw_err.strip() or f"Docker exited with code {proc.returncode}.")
-        return SandboxResult(
-            ok=ok,
-            stdout=raw_out,
-            stderr=raw_err,
-            exit_code=proc.returncode,
-            duration_ms=duration_ms,
-            truncated=truncated,
-            error=error_msg,
+        return _collect_result(
+            proc,
+            timeout_s=timeout_s,
+            max_output_chars=max_output_chars,
+            start=start,
+            timeout_error=f"Docker execution timed out after {timeout_s:.1f}s; container killed.",
+            exit_prefix="Docker exited with code",
+            on_timeout=_kill_container,
         )
 
 

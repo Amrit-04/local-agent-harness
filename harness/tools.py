@@ -154,9 +154,6 @@ class ToolRegistry:
             return _decorator(func)
         return _decorator
 
-    def add_spec(self, spec: ToolSpec) -> None:
-        self._tools[spec.name] = spec
-
     def has_tool(self, name: str) -> bool:
         return name in self._tools
 
@@ -174,7 +171,7 @@ class ToolRegistry:
         sub = ToolRegistry(max_output_chars=self.max_output_chars)
         for name, spec in self._tools.items():
             if name in allowed:
-                sub.add_spec(spec)
+                sub._tools[name] = spec
         return sub
 
     def prompt_schemas(self) -> list[dict[str, Any]]:
@@ -215,37 +212,28 @@ class ToolRegistry:
 
             if isinstance(raw_result, ToolExecutionResult):
                 out_text, out_trunc = truncate_text(raw_result.output, limit)
-                err_text = raw_result.error
-                err_trunc = False
-                if err_text:
-                    err_text, err_trunc = truncate_text(err_text, limit)
-                return ToolExecutionResult(
-                    tool_name=name,
-                    ok=raw_result.ok,
-                    output=out_text,
-                    error=err_text,
-                    duration_ms=raw_result.duration_ms or duration_ms,
-                    truncated=raw_result.truncated or out_trunc or err_trunc,
+                err_text, err_trunc = (
+                    truncate_text(raw_result.error, limit)
+                    if raw_result.error
+                    else (None, False)
+                )
+                return raw_result.model_copy(
+                    update={
+                        "tool_name": name,
+                        "output": out_text,
+                        "error": err_text,
+                        "duration_ms": raw_result.duration_ms or duration_ms,
+                        "truncated": raw_result.truncated or out_trunc or err_trunc,
+                    }
                 )
 
-            text = str(raw_result)
-            out_text, truncated = truncate_text(text, limit)
+            out_text, truncated = truncate_text(str(raw_result), limit)
             return ToolExecutionResult(
-                tool_name=name,
-                ok=True,
-                output=out_text,
-                duration_ms=duration_ms,
-                truncated=truncated,
-            )
-        except PathJailError as exc:
-            return ToolExecutionResult(
-                tool_name=name,
-                ok=False,
-                error=str(exc),
-                duration_ms=(time.perf_counter() - start) * 1000,
+                tool_name=name, ok=True, output=out_text, duration_ms=duration_ms, truncated=truncated
             )
         except Exception as exc:
-            err_text, err_trunc = truncate_text(f"{type(exc).__name__}: {exc}", limit)
+            msg = str(exc) if isinstance(exc, PathJailError) else f"{type(exc).__name__}: {exc}"
+            err_text, err_trunc = truncate_text(msg, limit)
             return ToolExecutionResult(
                 tool_name=name,
                 ok=False,

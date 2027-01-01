@@ -197,15 +197,18 @@ class TraceStore:
                 ),
             )
 
+    def _missing_ro_db(self) -> bool:
+        return self.read_only and not self.db_path.exists()
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        if self.read_only and not self.db_path.exists():
+        if self._missing_ro_db():
             return None
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row) if row is not None else None
 
     def get_steps(self, run_id: str) -> list[dict[str, Any]]:
-        if self.read_only and not self.db_path.exists():
+        if self._missing_ro_db():
             return []
         with self._connect() as conn:
             rows = conn.execute(
@@ -215,7 +218,7 @@ class TraceStore:
             return [dict(r) for r in rows]
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
-        if self.read_only and not self.db_path.exists():
+        if self._missing_ro_db():
             return []
         with self._connect() as conn:
             rows = conn.execute(
@@ -226,14 +229,10 @@ class TraceStore:
 
     def get_aggregate_stats(self, run_ids: list[str]) -> dict[str, Any]:
         """Compute aggregate telemetry across a list of run IDs."""
-        if not run_ids or (self.read_only and not self.db_path.exists()):
+        if not run_ids or self._missing_ro_db():
             return {
-                "runs": 0,
-                "completed_runs": 0,
-                "total_steps": 0,
                 "repaired_steps": 0,
                 "failed_steps": 0,
-                "tool_error_steps": 0,
                 "total_retries": 0,
                 "avg_retries_per_run": 0.0,
                 "total_tokens": 0,
@@ -248,8 +247,6 @@ class TraceStore:
                 f"""
                 SELECT
                     COUNT(*) AS runs,
-                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_runs,
-                    SUM(steps) AS total_steps,
                     SUM(total_retries) AS total_retries,
                     SUM(total_tokens) AS total_tokens,
                     SUM(total_latency_ms) AS total_latency_ms
@@ -263,8 +260,7 @@ class TraceStore:
                 f"""
                 SELECT
                     SUM(CASE WHEN status = 'repaired' THEN 1 ELSE 0 END) AS repaired_steps,
-                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_steps,
-                    SUM(CASE WHEN status = 'tool_error' THEN 1 ELSE 0 END) AS tool_error_steps
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_steps
                 FROM steps
                 WHERE run_id IN ({placeholders})
                 """,
@@ -279,12 +275,8 @@ class TraceStore:
         total_retries = int(run_row["total_retries"] or 0)
 
         return {
-            "runs": runs_count,
-            "completed_runs": int(run_row["completed_runs"] or 0),
-            "total_steps": int(run_row["total_steps"] or 0),
             "repaired_steps": repaired_steps,
             "failed_steps": failed_steps,
-            "tool_error_steps": int(step_row["tool_error_steps"] or 0),
             "total_retries": total_retries,
             "avg_retries_per_run": (total_retries / runs_count) if runs_count else 0.0,
             "total_tokens": int(run_row["total_tokens"] or 0),

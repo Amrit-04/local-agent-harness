@@ -320,9 +320,3 @@ def run_comparison_benchmark(
     report_path = out_dir / f"bench_{ts}.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report, report_path
-
-
-if __name__ == "__main__":
-    data, path = run_comparison_benchmark(mock=True)
-    print(f"Saved report to {path}")
-    print(format_markdown_table(data))

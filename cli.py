@@ -357,7 +357,3 @@ def view(
 
     console.print(f"Serving read-only trace viewer at http://{host}:{port}")
     serve(db_path=db, host=host, port=port)
-
-
-if __name__ == "__main__":
-    app()
